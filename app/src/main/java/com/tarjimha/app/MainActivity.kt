@@ -27,7 +27,6 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 
-// أيقونات فيكتور مرسومة بدقة بدون أي إيموجيات
 class VectorGlyphView(
     context: Context,
     private val glyphType: String,
@@ -61,7 +60,6 @@ class VectorGlyphView(
             }
             "FULLSCREEN" -> {
                 val len = w * 0.22f
-                // زوايا الإطار الأربعة
                 canvas.drawPath(Path().apply { moveTo(p, p + len); lineTo(p, p); lineTo(p + len, p) }, paint)
                 canvas.drawPath(Path().apply { moveTo(w - p - len, p); lineTo(w - p, p); lineTo(w - p, p + len) }, paint)
                 canvas.drawPath(Path().apply { moveTo(p, h - p - len); lineTo(p, h - p); lineTo(p + len, h - p) }, paint)
@@ -136,8 +134,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var rootScroll: ScrollView
 
     private var selectedMode = "CINEMA_OCR"
-    private var currentScreen = "HOME" // ONBOARDING, AUTH, SUBSCRIPTION, HOME, SETTINGS
-    private var authTab = "LOGIN" // LOGIN, REGISTER, RESET
+    private var currentScreen = "HOME"
+    private var authTab = "LOGIN"
     private var onboardingStep = 0
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -159,7 +157,6 @@ class MainActivity : AppCompatActivity() {
         val prefs = getSharedPreferences("tarjimha_prefs", Context.MODE_PRIVATE)
         val isDark = prefs.getBoolean("dark_mode", true)
 
-        // لوحة ألوان فاخرة (Obsidian & Champagne Gold / Alabaster)
         val bgMain = if (isDark) Color.parseColor("#09090B") else Color.parseColor("#FAFAFA")
         val bgSurface = if (isDark) Color.parseColor("#121215") else Color.parseColor("#FFFFFF")
         val bgElevated = if (isDark) Color.parseColor("#1A1A1F") else Color.parseColor("#F4F4F5")
@@ -177,7 +174,6 @@ class MainActivity : AppCompatActivity() {
             setPadding(48, 44, 48, 48)
         }
 
-        // الشريط العلوي البسيط
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -205,54 +201,26 @@ class MainActivity : AppCompatActivity() {
             })
         }
 
-        // زر الاشتراك Pro
-        val proChip = createIconChip(
-            glyph = "CROWN",
-            label = "PRO",
-            bg = bgSurface,
-            stroke = goldAccent,
-            contentColor = goldAccent
-        ) {
+        val proChip = createIconChip("CROWN", "PRO", bgSurface, goldAccent, goldAccent) {
             currentScreen = if (currentScreen == "SUBSCRIPTION") "HOME" else "SUBSCRIPTION"
             renderUI()
         }
 
-        // زر الحساب
-        val userChip = createIconChip(
-            glyph = "USER",
-            label = null,
-            bg = bgSurface,
-            stroke = borderCol,
-            contentColor = textPrimary
-        ) {
+        val userChip = createIconChip("USER", null, bgSurface, borderCol, textPrimary) {
             currentScreen = if (currentScreen == "AUTH") "HOME" else "AUTH"
             renderUI()
         }.apply {
             (layoutParams as LinearLayout.LayoutParams).marginStart = 12
         }
 
-        // زر الوضع الليلي/النهاري
-        val themeChip = createIconChip(
-            glyph = if (isDark) "THEME_SUN" else "THEME_MOON",
-            label = null,
-            bg = bgSurface,
-            stroke = borderCol,
-            contentColor = textPrimary
-        ) {
+        val themeChip = createIconChip(if (isDark) "THEME_SUN" else "THEME_MOON", null, bgSurface, borderCol, textPrimary) {
             prefs.edit().putBoolean("dark_mode", !isDark).apply()
             renderUI()
         }.apply {
             (layoutParams as LinearLayout.LayoutParams).marginStart = 12
         }
 
-        // زر الإعدادات
-        val settingsChip = createIconChip(
-            glyph = "SETTINGS",
-            label = null,
-            bg = bgSurface,
-            stroke = borderCol,
-            contentColor = textPrimary
-        ) {
+        val settingsChip = createIconChip("SETTINGS", null, bgSurface, borderCol, textPrimary) {
             currentScreen = if (currentScreen == "SETTINGS") "HOME" else "SETTINGS"
             renderUI()
         }.apply {
@@ -294,4 +262,76 @@ class MainActivity : AppCompatActivity() {
             gravity = Gravity.CENTER
             setPadding(36, 36, 36, 36)
             background = GradientDrawable().apply {
-                setColor
+                setColor(Color.argb(25, 212, 175, 55))
+                cornerRadius = 100f
+                setStroke(2, goldAccent)
+            }
+            addView(VectorGlyphView(context, glyph, goldAccent, 36))
+        }
+
+        val stepText = TextView(this).apply {
+            text = "${onboardingStep + 1} / 3"
+            textSize = 12f
+            setTextColor(goldAccent)
+            setPadding(0, 28, 0, 8)
+        }
+
+        val titleTv = TextView(this).apply {
+            text = title
+            textSize = 22f
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setTextColor(textPrimary)
+            gravity = Gravity.CENTER
+        }
+
+        val descTv = TextView(this).apply {
+            text = desc
+            textSize = 14f
+            setTextColor(textMuted)
+            gravity = Gravity.CENTER
+            setPadding(0, 12, 0, 36)
+        }
+
+        val nextBtn = createPrimaryLuxuryBtn(
+            label = if (onboardingStep < 2) "التالي" else "دخول التطبيق",
+            bgCol = textPrimary,
+            txtCol = bgSurface
+        ) {
+            if (onboardingStep < 2) {
+                onboardingStep++
+                renderUI()
+            } else {
+                getSharedPreferences("tarjimha_prefs", Context.MODE_PRIVATE)
+                    .edit().putBoolean("seen_onboarding", true).apply()
+                currentScreen = "HOME"
+                renderUI()
+            }
+        }
+
+        card.addView(iconHolder)
+        card.addView(stepText)
+        card.addView(titleTv)
+        card.addView(descTv)
+        card.addView(nextBtn)
+        parent.addView(card)
+    }
+
+    private fun renderHome(
+        parent: LinearLayout, bgSurface: Int, bgElevated: Int, borderCol: Int,
+        textPrimary: Int, textMuted: Int, goldAccent: Int
+    ) {
+        val card = createLuxuryCard(bgSurface, borderCol)
+
+        val sectionHeader = TextView(this).apply {
+            text = "اختر وضع الترجمة"
+            textSize = 13f
+            setTextColor(textMuted)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = 20 }
+        }
+        card.addView(sectionHeader)
+
+        val modes = listOf(
+            Triple("CINEMA_OCR", "CINEMA", "ترجمة سفلية" to "للأفلام والمشاهد السينمائية"),
