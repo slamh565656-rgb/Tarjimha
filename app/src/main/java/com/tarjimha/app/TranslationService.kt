@@ -180,4 +180,389 @@ class TranslationService : Service() {
             .build()
         startForeground(1, notification)
         setupOverlay()
-        enToArTranslator
+        enToArTranslator.downloadModelIfNeeded()
+    }
+
+    private fun setupOverlay() {
+        windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        cinemaView = CinemaSubtitleView(this)
+
+        val layoutFlag = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        } else {
+            WindowManager.LayoutParams.TYPE_PHONE
+        }
+
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            layoutFlag,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        )
+
+        windowManager.addView(cinemaView, params)
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val mode = intent?.getStringExtra("MODE") ?: "TEXT_ONLY"
+        val resultCode = intent?.getIntExtra("RESULT_CODE", Activity.RESULT_CANCELED) ?: Activity.RESULT_CANCELED
+        val data: Intent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent?.getParcelableExtra("DATA", Intent::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            intent?.getParcelableExtra("DATA")
+        }
+
+        if (resultCode == Activity.RESULT_OK && data != null) {
+            val projectionManager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+            mediaProjection = projectionManager.getMediaProjection(resultCode, data)
+            startScreenCapture()
+
+            if (mode == "INTERNAL_AUDIO_AND_TEXT" && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                prepareVoskAndStartInternalAudio()
+            }
+        }
+        return START_STICKY
+    }
+
+    private fun prepareVoskAndStartInternalAudio() {
+        Thread {
+            try {
+                val modelDir = File(filesDir, "vosk-model-small-en-us-0.15")
+                if (!modelDir.exists() || modelDir.listFiles().isNullOrEmpty()) {
+                    handler.post {
+                        cinemaView.statusNotice = "⏳ جاري تجهيز محرك الصوت الداخلي لأول مرة (40 ميجا)..."
+                        cinemaView.invalidate()
+                    }
+                    val zipFile = File(cacheDir, "vosk-en.zip")
+                    URL("https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip").openStream().use { input ->
+                        FileOutputStream(zipFile).use { output ->
+                            input.copyTo(output)
+                        }
+                    }
+                    ZipInputStream(zipFile.inputStream()).use { zis ->
+                        var entry = zis.nextEntry
+                        while (entry != null) {
+                            val outFile = File(filesDir, entry.name)
+                            if (entry.isDirectory) {
+                                outFile.mkdirs()
+                            } else {
+                                outFile.parentFile?.mkdirs()
+                                FileOutputStream(outFile).use { fos ->
+                                    zis.copyTo(fos)
+                                }
+                            }
+                            entry = zis.nextEntry
+                        }
+                    }
+                    zipFile.delete()
+                }
+
+                voskModel = Model(modelDir.absolutePath)
+                handler.post {
+                    cinemaView.statusNotice = "✅ محرك الصوت الداخلي جاهز!"
+                    cinemaView.invalidate()
+                }
+                handler.postDelayed({
+                    cinemaView.statusNotice = ""
+                    cinemaView.invalidate()
+                }, 2500)
+
+                startInternalAudioRecognition()
+            } catch (e: Exception) {
+                handler.post {
+                    cinemaView.statusNotice = "تعذر تحميل محرك الصوت، تأكد من الإنترنت لأول مرة"
+                    cinemaView.invalidate()
+                }
+            }
+        }.start()
+    }
+
+    private fun startInternalAudioRecognition() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        val projection = mediaProjection ?: return
+        val model = voskModel ?: return
+
+        try {
+            val config = AudioPlaybackCaptureConfiguration.Builder(projection)
+                .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+                .addMatchingUsage(AudioAttributes.USAGE_GAME)
+                .build()
+
+            val sampleRate = 16000
+            val audioFormat = AudioFormat.Builder()
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .setSampleRate(sampleRate)
+                .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+                .build()
+
+            val bufferSize = AudioRecord.getMinBufferSize(
+                sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
+            ) * 2
+
+            audioRecord = AudioRecord.Builder()
+                .setAudioFormat(audioFormat)
+                .setBufferSizeInBytes(bufferSize)
+                .setAudioPlaybackCaptureConfig(config)
+                .build()
+
+            val recognizer = Recognizer(model, sampleRate.toFloat())
+            audioRecord?.startRecording()
+            isCapturingAudio = true
+
+            Thread {
+                val buffer = ShortArray(2048)
+                var clearTimer: Runnable? = null
+
+                while (isCapturingAudio) {
+                    val read = audioRecord?.read(buffer, 0, buffer.size) ?: 0
+                    if (read > 0) {
+                        val isFinal = recognizer.acceptWaveForm(buffer, read)
+                        val jsonStr = if (isFinal) recognizer.result else recognizer.partialResult
+                        val key = if (isFinal) "text" else "partial"
+                        val spokenText = JSONObject(jsonStr).optString(key, "").trim()
+
+                        if (spokenText.length >= 3 && spokenText != lastSpokenSentence) {
+                            lastSpokenSentence = spokenText
+                            val cached = translationCache[spokenText]
+                            if (cached != null) {
+                                handler.post {
+                                    cinemaView.audioSubtitleText = cached
+                                    cinemaView.invalidate()
+                                }
+                            } else {
+                                enToArTranslator.translate(spokenText)
+                                    .addOnSuccessListener { translatedAr ->
+                                        if (isFinal) translationCache[spokenText] = translatedAr
+                                        handler.post {
+                                            cinemaView.audioSubtitleText = translatedAr
+                                            cinemaView.invalidate()
+                                        }
+                                    }
+                            }
+
+                            clearTimer?.let { handler.removeCallbacks(it) }
+                            clearTimer = Runnable {
+                                cinemaView.audioSubtitleText = ""
+                                cinemaView.invalidate()
+                            }
+                            handler.postDelayed(clearTimer!!, 3500)
+                        }
+                    }
+                }
+                recognizer.close()
+            }.start()
+        } catch (e: Exception) {
+            handler.post {
+                cinemaView.statusNotice = "هذا التطبيق يمنع التقاط الصوت الداخلي"
+                cinemaView.invalidate()
+            }
+        }
+    }
+
+    private fun startScreenCapture() {
+        val metrics = resources.displayMetrics
+        val width = metrics.widthPixels
+        val height = metrics.heightPixels
+        val density = metrics.densityDpi
+
+        imageReader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
+        virtualDisplay = mediaProjection?.createVirtualDisplay(
+            "TarjimhaCapture", width, height, density,
+            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+            imageReader?.surface, null, null
+        )
+
+        handler.postDelayed(object : Runnable {
+            override fun run() {
+                captureSubtitleZone()
+                handler.postDelayed(this, 350)
+            }
+        }, 350)
+    }
+
+    private fun captureSubtitleZone() {
+        if (isProcessingScreen) return
+        val image = imageReader?.acquireLatestImage() ?: return
+        isProcessingScreen = true
+
+        try {
+            val planes = image.planes
+            val buffer = planes[0].buffer
+            val pixelStride = planes[0].pixelStride
+            val rowStride = planes[0].rowStride
+            val rowPadding = rowStride - pixelStride * image.width
+
+            val fullBitmap = Bitmap.createBitmap(
+                image.width + rowPadding / pixelStride,
+                image.height, Bitmap.Config.ARGB_8888
+            )
+            fullBitmap.copyPixelsFromBuffer(buffer)
+            image.close()
+
+            val cropStartY = (image.height * 0.65).toInt()
+            val cropHeight = image.height - cropStartY
+            val cropStartX = (image.width * 0.08).toInt()
+            val cropWidth = (image.width * 0.84).toInt()
+
+            val subtitleAreaBitmap = Bitmap.createBitmap(
+                fullBitmap, cropStartX, cropStartY, cropWidth, cropHeight
+            )
+            fullBitmap.recycle()
+
+            val inputImage = InputImage.fromBitmap(subtitleAreaBitmap, 0)
+
+            latinRecognizer.process(inputImage)
+                .addOnSuccessListener { visionText ->
+                    if (visionText.textBlocks.isNotEmpty()) {
+                        handleSubtitleBlocks(visionText.textBlocks, cropStartY)
+                    } else {
+                        tryAsianSubtitle(inputImage, cropStartY)
+                    }
+                    isProcessingScreen = false
+                }
+                .addOnFailureListener {
+                    isProcessingScreen = false
+                }
+        } catch (e: Exception) {
+            image.close()
+            isProcessingScreen = false
+        }
+    }
+
+    private fun tryAsianSubtitle(inputImage: InputImage, cropStartY: Int) {
+        japaneseRecognizer.process(inputImage)
+            .addOnSuccessListener { visionText ->
+                if (visionText.textBlocks.isNotEmpty()) {
+                    handleSubtitleBlocks(visionText.textBlocks, cropStartY)
+                } else {
+                    emptyFramesCount++
+                    if (emptyFramesCount >= 3) {
+                        lastSourceSubtitle = ""
+                        handler.post {
+                            cinemaView.ocrSubtitleText = ""
+                            cinemaView.invalidate()
+                        }
+                    }
+                }
+            }
+    }
+
+    private fun handleSubtitleBlocks(blocks: List<Text.TextBlock>, cropStartY: Int) {
+        val sortedBlocks = blocks
+            .filter { it.text.trim().length >= 2 }
+            .sortedBy { it.boundingBox?.top ?: 0 }
+
+        if (sortedBlocks.isEmpty()) {
+            emptyFramesCount++
+            if (emptyFramesCount >= 3) {
+                lastSourceSubtitle = ""
+                handler.post {
+                    cinemaView.ocrSubtitleText = ""
+                    cinemaView.invalidate()
+                }
+            }
+            return
+        }
+
+        emptyFramesCount = 0
+        val combinedSubtitle = sortedBlocks.joinToString("\n") {
+            it.text.replace("\n", " ").trim()
+        }
+
+        val firstBlockTop = sortedBlocks.first().boundingBox?.top ?: 0
+        val screenY = (cropStartY + firstBlockTop).toFloat()
+
+        if (combinedSubtitle == lastSourceSubtitle) {
+            handler.post {
+                cinemaView.subtitleTopY = screenY
+                cinemaView.invalidate()
+            }
+            return
+        }
+
+        lastSourceSubtitle = combinedSubtitle
+
+        val cached = translationCache[combinedSubtitle]
+        if (cached != null) {
+            handler.post {
+                cinemaView.ocrSubtitleText = cached
+                cinemaView.subtitleTopY = screenY
+                cinemaView.invalidate()
+            }
+            return
+        }
+
+        translateCinemaLine(combinedSubtitle, screenY)
+    }
+
+    private fun translateCinemaLine(sourceText: String, screenY: Float) {
+        languageIdentifier.identifyLanguage(sourceText)
+            .addOnSuccessListener { languageCode ->
+                if (languageCode == "ar") {
+                    handler.post {
+                        cinemaView.ocrSubtitleText = sourceText
+                        cinemaView.subtitleTopY = screenY
+                        cinemaView.invalidate()
+                    }
+                    return@addOnSuccessListener
+                }
+
+                val sourceLang = if (languageCode == "und") {
+                    TranslateLanguage.ENGLISH
+                } else {
+                    TranslateLanguage.fromLanguageTag(languageCode) ?: TranslateLanguage.ENGLISH
+                }
+
+                val options = TranslatorOptions.Builder()
+                    .setSourceLanguage(sourceLang)
+                    .setTargetLanguage(TranslateLanguage.ARABIC)
+                    .build()
+
+                val translator = Translation.getClient(options)
+                translator.downloadModelIfNeeded()
+                    .addOnSuccessListener {
+                        translator.translate(sourceText)
+                            .addOnSuccessListener { translated ->
+                                translationCache[sourceText] = translated
+                                handler.post {
+                                    cinemaView.ocrSubtitleText = translated
+                                    cinemaView.subtitleTopY = screenY
+                                    cinemaView.invalidate()
+                                }
+                            }
+                    }
+            }
+    }
+
+    private fun createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = NotificationChannel(
+                "TARJIMHA_CHANNEL",
+                "خدمة ترجمة ترجمها",
+                NotificationManager.IMPORTANCE_LOW
+            )
+            val manager = getSystemService(NotificationManager::class.java)
+            manager.createNotificationChannel(channel)
+        }
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        isCapturingAudio = false
+        try {
+            audioRecord?.stop()
+            audioRecord?.release()
+        } catch (_: Exception) {}
+        voskModel?.close()
+        handler.removeCallbacksAndMessages(null)
+        virtualDisplay?.release()
+        mediaProjection?.stop()
+        if (::cinemaView.isInitialized) {
+            windowManager.removeView(cinemaView)
+        }
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+}
