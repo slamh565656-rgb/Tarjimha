@@ -37,7 +37,6 @@ import android.view.View
 import android.view.WindowManager
 import android.widget.TextView
 import androidx.core.app.NotificationCompat
-import com.google.mlkit.nl.languageid.LanguageIdentification
 import com.google.mlkit.nl.translate.TranslateLanguage
 import com.google.mlkit.nl.translate.Translation
 import com.google.mlkit.nl.translate.TranslatorOptions
@@ -52,7 +51,6 @@ import org.vosk.Recognizer
 import java.io.File
 import java.io.FileOutputStream
 import java.net.URL
-import java.util.LinkedList
 import java.util.zip.ZipInputStream
 
 data class ScreenOverlayItem(
@@ -83,11 +81,20 @@ class CinemaSubtitleView(context: Context) : View(context) {
         setShadowLayer(5f, 2f, 2f, Color.BLACK)
     }
 
+    private var cachedSizeSp = -1f
+    private var cachedStyleKey = ""
+    private var cachedAlpha = -1
+
     private fun applyUserStyle() {
         val prefs = context.getSharedPreferences("tarjimha_prefs", Context.MODE_PRIVATE)
         val sizeSp = prefs.getFloat("sub_font_size", 20f)
         val styleKey = prefs.getString("sub_font_style", "BOLD") ?: "BOLD"
         val bgAlpha = prefs.getInt("sub_bg_alpha", 175)
+
+        if (sizeSp == cachedSizeSp && styleKey == cachedStyleKey && bgAlpha == cachedAlpha) return
+        cachedSizeSp = sizeSp
+        cachedStyleKey = styleKey
+        cachedAlpha = bgAlpha
 
         val pxSize = TypedValue.applyDimension(
             TypedValue.COMPLEX_UNIT_SP, sizeSp, resources.displayMetrics
@@ -128,14 +135,14 @@ class CinemaSubtitleView(context: Context) : View(context) {
     }
 
     private fun drawCenteredSubtitle(canvas: Canvas, rawText: String, customTopY: Float) {
-        val maxTextWidth = (width * 0.84f).toInt().coerceAtLeast(200)
+        val maxTextWidth = (width * 0.86f).toInt().coerceAtLeast(200)
         val cleanText = formatTwoLines(rawText)
 
         val strokeLayout = StaticLayout.Builder.obtain(
             cleanText, 0, cleanText.length, strokePaint, maxTextWidth
         )
             .setAlignment(Layout.Alignment.ALIGN_CENTER)
-            .setLineSpacing(6f, 1.0f)
+            .setLineSpacing(5f, 1.0f)
             .setMaxLines(2)
             .setIncludePad(false)
             .build()
@@ -144,7 +151,7 @@ class CinemaSubtitleView(context: Context) : View(context) {
             cleanText, 0, cleanText.length, fillPaint, maxTextWidth
         )
             .setAlignment(Layout.Alignment.ALIGN_CENTER)
-            .setLineSpacing(6f, 1.0f)
+            .setLineSpacing(5f, 1.0f)
             .setMaxLines(2)
             .setIncludePad(false)
             .build()
@@ -155,8 +162,8 @@ class CinemaSubtitleView(context: Context) : View(context) {
             if (w > maxLineWidth) maxLineWidth = w
         }
 
-        val padX = 28f
-        val padY = 14f
+        val padX = 26f
+        val padY = 12f
         val boxW = maxLineWidth + padX * 2
         val boxH = fillLayout.height + padY * 2
 
@@ -181,9 +188,9 @@ class CinemaSubtitleView(context: Context) : View(context) {
     }
 
     private fun drawInPlaceBox(canvas: Canvas, item: ScreenOverlayItem) {
-        val boxWidth = item.bounds.width().coerceIn(140f, width * 0.85f).toInt()
+        val boxWidth = item.bounds.width().coerceIn(130f, width * 0.85f).toInt()
         val origSize = fillPaint.textSize
-        val compactSize = (origSize * 0.82f).coerceIn(24f, 40f)
+        val compactSize = (origSize * 0.80f).coerceIn(22f, 38f)
         strokePaint.textSize = compactSize
         fillPaint.textSize = compactSize
 
@@ -205,7 +212,7 @@ class CinemaSubtitleView(context: Context) : View(context) {
             .setIncludePad(false)
             .build()
 
-        val pad = 12f
+        val pad = 10f
         val left = item.bounds.left.coerceIn(12f, width - boxWidth - 12f)
         val top = item.bounds.top.coerceIn(24f, height - layout.height - 24f)
         val bgRect = RectF(left - pad, top - pad / 2f, left + boxWidth + pad, top + layout.height + pad / 2f)
@@ -223,12 +230,13 @@ class CinemaSubtitleView(context: Context) : View(context) {
 
     private fun formatTwoLines(text: String): String {
         val singleLine = text.replace("\n", " ").replace(Regex("\\s+"), " ").trim()
-        if (singleLine.length <= 48) return singleLine
-        val mid = singleLine.length / 2
-        val splitIdx = singleLine.indexOf(' ', mid).takeIf { it != -1 }
-            ?: singleLine.lastIndexOf(' ', mid).takeIf { it != -1 }
-            ?: return singleLine
-        return singleLine.substring(0, splitIdx) + "\n" + singleLine.substring(splitIdx + 1)
+        if (singleLine.length <= 52) return singleLine
+        val trimmed = if (singleLine.length > 105) singleLine.takeLast(105) else singleLine
+        val mid = trimmed.length / 2
+        val splitIdx = trimmed.indexOf(' ', mid).takeIf { it != -1 }
+            ?: trimmed.lastIndexOf(' ', mid).takeIf { it != -1 }
+            ?: return trimmed
+        return trimmed.substring(0, splitIdx) + "\n" + trimmed.substring(splitIdx + 1)
     }
 }
 
@@ -250,21 +258,25 @@ class TranslationService : Service() {
     private val handler = Handler(Looper.getMainLooper())
     private var isProcessingScreen = false
     private var lastSourceSubtitle = ""
+    private var lastSpokenPhrase = ""
     private var emptyFramesCount = 0
-    private val translationCache = LinkedHashMap<String, String>(250, 0.75f, true)
-
-    // طابور التوقيت السينمائي لمنع تداخل الجمل
-    private val subtitleQueue = LinkedList<String>()
-    private var isDisplayingQueuedSubtitle = false
-    private var lastQueuedEn = ""
+    private var hideAudioRunnable: Runnable? = null
+    private val translationCache = LinkedHashMap<String, String>(300, 0.75f, true)
 
     private val latinRecognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
     private val japaneseRecognizer = TextRecognition.getClient(JapaneseTextRecognizerOptions.Builder().build())
-    private val languageIdentifier = LanguageIdentification.getClient()
 
     private val enToArTranslator by lazy {
         val options = TranslatorOptions.Builder()
             .setSourceLanguage(TranslateLanguage.ENGLISH)
+            .setTargetLanguage(TranslateLanguage.ARABIC)
+            .build()
+        Translation.getClient(options)
+    }
+
+    private val jaToArTranslator by lazy {
+        val options = TranslatorOptions.Builder()
+            .setSourceLanguage(TranslateLanguage.JAPANESE)
             .setTargetLanguage(TranslateLanguage.ARABIC)
             .build()
         Translation.getClient(options)
@@ -281,6 +293,7 @@ class TranslationService : Service() {
         startForeground(1, notification)
         setupOverlays()
         enToArTranslator.downloadModelIfNeeded()
+        jaToArTranslator.downloadModelIfNeeded()
     }
 
     private fun setupOverlays() {
@@ -304,7 +317,6 @@ class TranslationService : Service() {
         )
         windowManager.addView(cinemaView, subtitleParams)
 
-        // زر إيقاف مؤقت/تشغيل عائم صغير في طرف الشاشة
         floatingPill = TextView(this).apply {
             text = "⏸"
             textSize = 14f
@@ -400,43 +412,20 @@ class TranslationService : Service() {
         return START_STICKY
     }
 
-    private fun enqueueSyncedSubtitle(arabicLine: String) {
-        val clean = arabicLine.trim()
-        if (clean.isEmpty()) return
+    private fun showInstantAudioSubtitle(arabicText: String) {
         handler.post {
             if (isPaused) return@post
-            if (subtitleQueue.size >= 3) {
-                subtitleQueue.removeFirst()
-            }
-            if (subtitleQueue.lastOrNull() != clean) {
-                subtitleQueue.add(clean)
-            }
-            if (!isDisplayingQueuedSubtitle) {
-                playNextSubtitleInQueue()
-            }
-        }
-    }
-
-    private fun playNextSubtitleInQueue() {
-        if (subtitleQueue.isEmpty() || isPaused) {
-            isDisplayingQueuedSubtitle = false
-            cinemaView.cinemaText = ""
+            cinemaView.cinemaText = arabicText
+            cinemaView.subtitleTopY = -1f
             cinemaView.invalidate()
-            return
+
+            hideAudioRunnable?.let { handler.removeCallbacks(it) }
+            hideAudioRunnable = Runnable {
+                cinemaView.cinemaText = ""
+                cinemaView.invalidate()
+            }
+            handler.postDelayed(hideAudioRunnable!!, 2600L)
         }
-
-        isDisplayingQueuedSubtitle = true
-        val nextLine = subtitleQueue.removeFirst()
-        cinemaView.cinemaText = nextLine
-        cinemaView.subtitleTopY = -1f
-        cinemaView.invalidate()
-
-        val wordCount = nextLine.split(" ").size
-        val displayDurationMs = (2400L + wordCount * 280L).coerceIn(2800L, 5200L)
-
-        handler.postDelayed({
-            playNextSubtitleInQueue()
-        }, displayDurationMs)
     }
 
     private fun prepareVoskAndStartInternalAudio() {
@@ -480,7 +469,7 @@ class TranslationService : Service() {
                 handler.postDelayed({
                     cinemaView.statusNotice = ""
                     cinemaView.invalidate()
-                }, 2000)
+                }, 1500)
 
                 startInternalAudioRecognition()
             } catch (e: Exception) {
@@ -525,25 +514,36 @@ class TranslationService : Service() {
             isCapturingAudio = true
 
             Thread {
-                val buffer = ShortArray(2048)
+                val buffer = ShortArray(1024)
+                var lastTranslateTime = 0L
+
                 while (isCapturingAudio) {
                     val read = audioRecord?.read(buffer, 0, buffer.size) ?: 0
                     if (read > 0 && !isPaused) {
                         val isFinal = recognizer.acceptWaveForm(buffer, read)
-                        if (isFinal) {
-                            val spokenText = JSONObject(recognizer.result).optString("text", "").trim()
-                            if (spokenText.length >= 3 && spokenText != lastQueuedEn) {
-                                lastQueuedEn = spokenText
-                                val cached = translationCache[spokenText]
-                                if (cached != null) {
-                                    enqueueSyncedSubtitle(cached)
-                                } else {
-                                    enToArTranslator.translate(spokenText)
-                                        .addOnSuccessListener { translatedAr ->
-                                            translationCache[spokenText] = translatedAr
-                                            enqueueSyncedSubtitle(translatedAr)
-                                        }
-                                }
+                        val now = System.currentTimeMillis()
+                        if (!isFinal && now - lastTranslateTime < 350L) continue
+
+                        val jsonStr = if (isFinal) recognizer.result else recognizer.partialResult
+                        val key = if (isFinal) "text" else "partial"
+                        val rawSpoken = JSONObject(jsonStr).optString(key, "").trim()
+
+                        // أخذ آخر 12 كلمة فقط لمنع تراكم النص الطويل
+                        val words = rawSpoken.split(" ").filter { it.isNotBlank() }
+                        val conciseSpoken = if (words.size > 12) words.takeLast(12).joinToString(" ") else rawSpoken
+
+                        if (conciseSpoken.length >= 3 && conciseSpoken != lastSpokenPhrase) {
+                            lastSpokenPhrase = conciseSpoken
+                            lastTranslateTime = now
+                            val cached = translationCache[conciseSpoken]
+                            if (cached != null) {
+                                showInstantAudioSubtitle(cached)
+                            } else {
+                                enToArTranslator.translate(conciseSpoken)
+                                    .addOnSuccessListener { translatedAr ->
+                                        if (isFinal) translationCache[conciseSpoken] = translatedAr
+                                        showInstantAudioSubtitle(translatedAr)
+                                    }
                             }
                         }
                     }
@@ -560,13 +560,14 @@ class TranslationService : Service() {
 
     private fun startScreenCapture() {
         val metrics = resources.displayMetrics
-        val width = metrics.widthPixels
-        val height = metrics.heightPixels
-        val density = metrics.densityDpi
+        // تقليص أبعاد الالتقاط للنصف لتسريع القراءة والترجمة 4 أضعاف
+        val captureW = (metrics.widthPixels / 2).coerceAtLeast(360)
+        val captureH = (metrics.heightPixels / 2).coerceAtLeast(640)
+        val density = metrics.densityDpi / 2
 
-        imageReader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
+        imageReader = ImageReader.newInstance(captureW, captureH, PixelFormat.RGBA_8888, 2)
         virtualDisplay = mediaProjection?.createVirtualDisplay(
-            "TarjimhaCapture", width, height, density,
+            "TarjimhaCapture", captureW, captureH, density,
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
             imageReader?.surface, null, null
         )
@@ -576,10 +577,10 @@ class TranslationService : Service() {
                 if (!isPaused) {
                     captureScreenText()
                 }
-                val interval = if (currentMode == "FULL_OCR") 700L else 400L
+                val interval = if (currentMode == "FULL_OCR") 320L else 180L
                 handler.postDelayed(this, interval)
             }
-        }, 400)
+        }, 180)
     }
 
     private fun captureScreenText() {
@@ -599,6 +600,8 @@ class TranslationService : Service() {
                 image.height, Bitmap.Config.ARGB_8888
             )
             fullBitmap.copyPixelsFromBuffer(buffer)
+            val imgW = image.width
+            val imgH = image.height
             image.close()
 
             if (currentMode == "FULL_OCR") {
@@ -614,10 +617,10 @@ class TranslationService : Service() {
                         isProcessingScreen = false
                     }
             } else {
-                val cropStartY = (image.height * 0.65).toInt()
-                val cropHeight = image.height - cropStartY
-                val cropStartX = (image.width * 0.08).toInt()
-                val cropWidth = (image.width * 0.84).toInt()
+                val cropStartY = (imgH * 0.65).toInt()
+                val cropHeight = imgH - cropStartY
+                val cropStartX = (imgW * 0.06).toInt()
+                val cropWidth = (imgW * 0.88).toInt()
 
                 val subtitleAreaBitmap = Bitmap.createBitmap(
                     fullBitmap, cropStartX, cropStartY, cropWidth, cropHeight
@@ -628,7 +631,7 @@ class TranslationService : Service() {
                 latinRecognizer.process(inputImage)
                     .addOnSuccessListener { visionText ->
                         if (visionText.textBlocks.isNotEmpty()) {
-                            handleCinemaBlocks(visionText.textBlocks, cropStartY)
+                            handleCinemaBlocks(visionText.textBlocks, cropStartY, isAsian = false)
                         } else {
                             tryAsianCinema(inputImage, cropStartY)
                         }
@@ -659,7 +662,9 @@ class TranslationService : Service() {
 
         for (block in validBlocks) {
             val raw = block.text.replace("\n", " ").trim()
-            val rect = RectF(block.boundingBox!!)
+            val b = block.boundingBox!!
+            // مضاعفة الإحداثيات ×2 لمطابقة الشاشة الحقيقية
+            val rect = RectF(b.left * 2f, b.top * 2f, b.right * 2f, b.bottom * 2f)
             val cached = translationCache[raw]
             if (cached != null) {
                 items.add(ScreenOverlayItem(cached, rect))
@@ -694,10 +699,10 @@ class TranslationService : Service() {
         japaneseRecognizer.process(inputImage)
             .addOnSuccessListener { visionText ->
                 if (visionText.textBlocks.isNotEmpty()) {
-                    handleCinemaBlocks(visionText.textBlocks, cropStartY)
+                    handleCinemaBlocks(visionText.textBlocks, cropStartY, isAsian = true)
                 } else {
                     emptyFramesCount++
-                    if (emptyFramesCount >= 5 && !isDisplayingQueuedSubtitle) {
+                    if (emptyFramesCount >= 3) {
                         lastSourceSubtitle = ""
                         handler.post {
                             cinemaView.cinemaText = ""
@@ -708,14 +713,14 @@ class TranslationService : Service() {
             }
     }
 
-    private fun handleCinemaBlocks(blocks: List<Text.TextBlock>, cropStartY: Int) {
+    private fun handleCinemaBlocks(blocks: List<Text.TextBlock>, cropStartY: Int, isAsian: Boolean) {
         val sortedBlocks = blocks
             .filter { it.text.trim().length >= 2 }
             .sortedBy { it.boundingBox?.top ?: 0 }
 
         if (sortedBlocks.isEmpty()) {
             emptyFramesCount++
-            if (emptyFramesCount >= 5 && !isDisplayingQueuedSubtitle) {
+            if (emptyFramesCount >= 3) {
                 lastSourceSubtitle = ""
                 handler.post {
                     cinemaView.cinemaText = ""
@@ -731,7 +736,7 @@ class TranslationService : Service() {
         }
 
         val firstBlockTop = sortedBlocks.first().boundingBox?.top ?: 0
-        val screenY = (cropStartY + firstBlockTop).toFloat()
+        val screenY = ((cropStartY + firstBlockTop) * 2).toFloat()
 
         if (combinedSubtitle == lastSourceSubtitle) {
             handler.post {
@@ -753,45 +758,15 @@ class TranslationService : Service() {
             return
         }
 
-        translateCinemaLine(combinedSubtitle, screenY)
-    }
-
-    private fun translateCinemaLine(sourceText: String, screenY: Float) {
-        languageIdentifier.identifyLanguage(sourceText)
-            .addOnSuccessListener { languageCode ->
-                if (languageCode == "ar") {
-                    handler.post {
-                        cinemaView.cinemaText = sourceText
-                        cinemaView.subtitleTopY = screenY
-                        cinemaView.invalidate()
-                    }
-                    return@addOnSuccessListener
+        val translator = if (isAsian) jaToArTranslator else enToArTranslator
+        translator.translate(combinedSubtitle)
+            .addOnSuccessListener { translated ->
+                translationCache[combinedSubtitle] = translated
+                handler.post {
+                    cinemaView.cinemaText = translated
+                    cinemaView.subtitleTopY = screenY
+                    cinemaView.invalidate()
                 }
-
-                val sourceLang = if (languageCode == "und") {
-                    TranslateLanguage.ENGLISH
-                } else {
-                    TranslateLanguage.fromLanguageTag(languageCode) ?: TranslateLanguage.ENGLISH
-                }
-
-                val options = TranslatorOptions.Builder()
-                    .setSourceLanguage(sourceLang)
-                    .setTargetLanguage(TranslateLanguage.ARABIC)
-                    .build()
-
-                val translator = Translation.getClient(options)
-                translator.downloadModelIfNeeded()
-                    .addOnSuccessListener {
-                        translator.translate(sourceText)
-                            .addOnSuccessListener { translated ->
-                                translationCache[sourceText] = translated
-                                handler.post {
-                                    cinemaView.cinemaText = translated
-                                    cinemaView.subtitleTopY = screenY
-                                    cinemaView.invalidate()
-                                }
-                            }
-                    }
             }
     }
 
